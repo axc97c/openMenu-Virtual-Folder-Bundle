@@ -501,6 +501,61 @@ controller_command(const inputs* current, const inputs* last, bool* fresh) {
     return NONE;
 }
 
+/* Retro Automation port D test launcher: stand-in for the Pico until it arrives.
+ * Holding exactly one mapped button on the port D controller for PORT4_FRAMES
+ * consecutive frames boots that GDEMU slot (slot 1 is this menu). Port D is
+ * kept out of normal menu input so the stand-in, and later the Pico, cannot
+ * move the cursor. */
+#define PORT4_PORT   3
+#define PORT4_FRAMES 3
+
+static const struct {
+    uint32_t button;
+    int slot;
+} port4_map[] = {
+    {CONT_A, 2},        {CONT_B, 3},          {CONT_X, 4},          {CONT_Y, 5},
+    {CONT_DPAD_UP, 6},  {CONT_DPAD_DOWN, 7},  {CONT_DPAD_LEFT, 8},  {CONT_DPAD_RIGHT, 9},
+};
+
+static void
+port4_check(void) {
+    static int last_slot = 0;
+    static int frames = 0;
+    uint32_t buttons = 0;
+    int slot = 0;
+
+    int irq = irq_disable();
+    maple_device_t* dev = maple_enum_dev(PORT4_PORT, 0);
+    if (dev && dev->valid && (dev->info.functions & MAPLE_FUNC_CONTROLLER) && dev->status_valid) {
+        buttons = ((cont_state_t*)dev->status)->buttons;
+    }
+    irq_restore(irq);
+
+    for (size_t i = 0; i < sizeof(port4_map) / sizeof(port4_map[0]); i++) {
+        if (buttons == port4_map[i].button) {
+            slot = port4_map[i].slot;
+        }
+    }
+
+    frames = (slot && slot == last_slot) ? frames + 1 : 1;
+    last_slot = slot;
+    /* Fire once per press: == rather than >= so a held button does not retry */
+    if (!slot || frames != PORT4_FRAMES) {
+        return;
+    }
+
+    const gd_item* item = list_find_by_slot(slot);
+    if (!item) {
+        printf("port4: no slot %d in OPENMENU.INI\n", slot);
+        return;
+    }
+    if (!strcmp(item->type, "psx")) {
+        bleem_launch(item);
+    } else {
+        dreamcast_launch_disc((gd_item*)item);
+    }
+}
+
 static enum control
 processInput(void) {
     inputs _input;
@@ -538,6 +593,9 @@ processInput(void) {
             int index = port * MAPLE_UNIT_COUNT + unit;
             controller_sample_t* sample = &samples[port][unit];
             controller_history_t* history = &controller_history[port][unit];
+            if (port == PORT4_PORT) {
+                continue; /* reserved for port4_check() */
+            }
             if (sample->reset || !sample->ready) {
                 memset(history, 0, sizeof(*history));
                 if (controller_owner == index) {
@@ -803,6 +861,7 @@ main(int argc, char* argv[]) {
     clock_extender_tick();
     for (;;) {
         z_reset();
+        port4_check();
         enum control input = translate_input();
 #if DEBUG_VMU_SYNC
         if (!handle_input_vmu_sync_debug(input))

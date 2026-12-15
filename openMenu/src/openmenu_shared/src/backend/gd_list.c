@@ -1373,6 +1373,17 @@ list_find_by_hash(unsigned int hash) {
     return NULL;
 }
 
+/* Retro Automation: the OPENMENU.INI entry for a raw GDEMU slot number, or NULL
+ * when the slot is the menu itself (1) or was not in the ini. */
+const gd_item*
+list_find_by_slot(int slot) {
+    if (!gd_slots_BASE || slot < 2 || slot > num_items_read) {
+        return NULL;
+    }
+    const gd_item* item = &gd_slots_BASE[slot - 1];
+    return item->slot_num == (unsigned int)slot ? item : NULL;
+}
+
 /* Falls back on the serial when the exact identity is gone, which happens
  * when a card gets rebuilt and titles come back spelled differently */
 const gd_item*
