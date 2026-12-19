@@ -19,6 +19,7 @@
 #include <dc/maple.h>
 #include <dc/maple/controller.h>
 #include <dc/maple/keyboard.h>
+#include <dc/maple/purupuru.h>
 #include <dc/maple/vmu.h>
 #include <dc/pvr.h>
 #include <dc/video.h>
@@ -38,6 +39,7 @@
 #include "backend/gdemu_sdk.h"
 #include "backend/last_game.h"
 #include "ui/common.h"
+#include "port4_frame.h"
 #include "ui/dc/input.h"
 #include "ui/dc/mouse.h"
 #include "ui/dc/pvr_texture.h"
@@ -501,54 +503,73 @@ controller_command(const inputs* current, const inputs* last, bool* fresh) {
     return NONE;
 }
 
-/* Retro Automation port D test launcher: stand-in for the Pico until it arrives.
- * Holding exactly one mapped button on the port D controller for PORT4_FRAMES
- * consecutive frames boots that GDEMU slot (slot 1 is this menu). Port D is
- * kept out of normal menu input so the stand-in, and later the Pico, cannot
- * move the cursor. */
-#define PORT4_PORT   3
-#define PORT4_FRAMES 3
+/* Retro Automation launch frames on port D (RetroAutomation README §6; decoder in port4_frame.h). The Pico holds a
+ * frame on the port D controller; a launch boots that GDEMU slot (the game id is the slot number, slot 1 is this
+ * menu), a ping only acks. The ack is one rumble command to port D's vibration pack, sent before the launch so it
+ * means "accepted, booting". Port D is kept out of normal menu input so the Pico cannot move the cursor. */
+#define PORT4_PORT 3
 
-static const struct {
-    uint32_t button;
-    int slot;
-} port4_map[] = {
-    {CONT_A, 2},        {CONT_B, 3},          {CONT_X, 4},          {CONT_Y, 5},
-    {CONT_DPAD_UP, 6},  {CONT_DPAD_DOWN, 7},  {CONT_DPAD_LEFT, 8},  {CONT_DPAD_RIGHT, 9},
-};
+/* All the face, Start and D-pad buttons; the frame must hold the four directions (plus Y as the toggle) and
+ * nothing else of these. */
+#define PORT4_BUTTONS                                                                                                  \
+    (CONT_A | CONT_B | CONT_C | CONT_D | CONT_X | CONT_Y | CONT_Z | CONT_START | CONT_DPAD_UP | CONT_DPAD_DOWN         \
+     | CONT_DPAD_LEFT | CONT_DPAD_RIGHT)
+#define PORT4_MAGIC (CONT_DPAD_UP | CONT_DPAD_DOWN | CONT_DPAD_LEFT | CONT_DPAD_RIGHT)
+
+static void
+port4_ack(void) {
+    int irq = irq_disable();
+    maple_device_t* pack = maple_enum_dev(PORT4_PORT, 1);
+    bool ok = pack && pack->valid && (pack->info.functions & MAPLE_FUNC_PURUPURU);
+    irq_restore(irq);
+    if (!ok) {
+        printf("port4: no vibration pack on D1, no ack\n");
+        return;
+    }
+    purupuru_effect_t effect = {.duration = 1,
+                                .effect2 = PURUPURU_EFFECT2_LINTENSITY(4),
+                                .effect1 = PURUPURU_EFFECT1_INTENSITY(4),
+                                .special = PURUPURU_SPECIAL_MOTOR1};
+    /* Blocks until the pack answers (or 500 ms), so the ack is out before a launch takes the console away */
+    purupuru_rumble(pack, &effect);
+}
 
 static void
 port4_check(void) {
-    static int last_slot = 0;
-    static int frames = 0;
-    uint32_t buttons = 0;
-    int slot = 0;
+    static port4_decoder decoder = PORT4_DECODER_INIT;
+    cont_state_t state = {0};
+    bool have = false;
 
     int irq = irq_disable();
     maple_device_t* dev = maple_enum_dev(PORT4_PORT, 0);
     if (dev && dev->valid && (dev->info.functions & MAPLE_FUNC_CONTROLLER) && dev->status_valid) {
-        buttons = ((cont_state_t*)dev->status)->buttons;
+        state = *(cont_state_t*)dev->status;
+        have = true;
     }
     irq_restore(irq);
 
-    for (size_t i = 0; i < sizeof(port4_map) / sizeof(port4_map[0]); i++) {
-        if (buttons == port4_map[i].button) {
-            slot = port4_map[i].slot;
-        }
+    uint32_t buttons = have ? state.buttons & PORT4_BUTTONS : 0;
+    int magic = have && (buttons & ~CONT_Y) == PORT4_MAGIC;
+    int game = 0;
+    /* KOS gives the sticks centred (raw - 128); the frame uses the raw bytes */
+    int cmd = port4_feed(&decoder, magic, (buttons & CONT_Y) != 0, (uint8_t)(state.joyx + 128),
+                         (uint8_t)(state.joyy + 128), (uint8_t)state.ltrig, &game);
+    if (cmd == PORT4_CMD_PING) {
+        printf("port4: ping\n");
+        port4_ack();
+        return;
     }
-
-    frames = (slot && slot == last_slot) ? frames + 1 : 1;
-    last_slot = slot;
-    /* Fire once per press: == rather than >= so a held button does not retry */
-    if (!slot || frames != PORT4_FRAMES) {
+    if (cmd != PORT4_CMD_LAUNCH) {
         return;
     }
 
-    const gd_item* item = list_find_by_slot(slot);
+    const gd_item* item = list_find_by_slot(game);
     if (!item) {
-        printf("port4: no slot %d in OPENMENU.INI\n", slot);
+        /* No ack: brains times out rather than thinking a game is booting */
+        printf("port4: no slot %d in OPENMENU.INI\n", game);
         return;
     }
+    port4_ack();
     if (!strcmp(item->type, "psx")) {
         bleem_launch(item);
     } else {
